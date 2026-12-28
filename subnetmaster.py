@@ -1,161 +1,276 @@
 #!/usr/bin/env python3
+"""SubnetMaster: IPv4 ağlarını alt ağlara bölen komut satırı aracı.
+
+    python subnetmaster.py                       soru sorarak ilerler
+    python subnetmaster.py 192.168.1.0/24 4      doğrudan sonucu yazar
+"""
+from __future__ import annotations
+
+import argparse
+import csv
 import ipaddress
-import math
 import os
+import sys
+from dataclasses import dataclass
+from itertools import islice
+from pathlib import Path
 
-def calculate_subnets(ip: str, cidr: int, num_subnets: int):
-    # Ağ nesnesini güvenli biçimde oluştur
+SHOWN = 32          # ekranda gösterilen en çok satır
+MAX_SAVED = 2 ** 20  # dosyaya yazılan en çok alt ağ
+
+
+class SubnetError(ValueError):
+    """Kullanıcıya gösterilecek hata."""
+
+
+# -------------------------
+# Hesaplama
+# -------------------------
+def usable_hosts(prefix: int) -> int:
+    """/31 (RFC 3021) ve /32'de bütün adresler kullanılabilir."""
+    return 2 ** (32 - prefix) - (2 if prefix < 31 else 0)
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Bir ağın eşit alt ağlara bölünmesi. Alt ağlar istendikçe üretilir, bellekte tutulmaz."""
+
+    network: ipaddress.IPv4Network
+    count: int   # istenen alt ağ sayısı
+    prefix: int  # alt ağların maskesi
+
+    @property
+    def available(self) -> int:
+        return 2 ** (self.prefix - self.network.prefixlen)
+
+    @property
+    def hosts(self) -> int:
+        return usable_hosts(self.prefix)
+
+    def subnets(self):
+        return islice(self.network.subnets(new_prefix=self.prefix), self.count)
+
+
+def parse_network(text: str) -> ipaddress.IPv4Network:
+    """'192.168.1.0/24', '192.168.1.0/255.255.255.0' veya '192.168.1.0 24' biçimlerini kabul eder."""
+    text = "/".join(text.replace("/", " ").split())
+    if "/" not in text:
+        raise SubnetError("Maske eksik. Örnek: 192.168.1.0/24")
     try:
-        network = ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False)
-    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
-        print("Geçersiz CIDR değeri veya IP adresi! Lütfen geçerli bir IP adresi ve CIDR değeri girin.")
-        return [], 0, 0, 0
+        return ipaddress.IPv4Network(text, strict=False)
+    except ValueError:
+        raise SubnetError(f"“{text}” geçerli bir IPv4 ağı değil. Örnek: 192.168.1.0/24") from None
 
-    if num_subnets <= 0:
-        print("Geçersiz subnet sayısı! Subnet sayısı pozitif bir tamsayı olmalıdır.")
-        return [], 0, 0, 0
 
-    # İstenen alt ağ sayısını karşılamak için gereken yeni prefix (yukarı yuvarlanır)
-    needed_bits = math.ceil(math.log2(num_subnets))
-    new_prefix = cidr + needed_bits
+def make_plan(network: ipaddress.IPv4Network, count: int) -> Plan:
+    if count < 1:
+        raise SubnetError("Alt ağ sayısı en az 1 olmalı.")
+    prefix = network.prefixlen + (count - 1).bit_length()
+    if prefix > 32:
+        raise SubnetError(f"{network} en çok {group(network.num_addresses)} alt ağa bölünebilir.")
+    return Plan(network, count, prefix)
 
-    if new_prefix > 32:
-        print("İstenen sayıda alt ağa bölmek için yeterli bit yok. Daha büyük bir ağ aralığı seçin veya alt ağ sayısını azaltın.")
-        return [], 0, 0, 0
 
-    # Alt ağları üret
+def usable_range(net: ipaddress.IPv4Network) -> tuple[str, str]:
+    edge = 1 if net.prefixlen < 31 else 0
+    return str(net[edge]), str(net[-1 - edge])
+
+
+def broadcast(net: ipaddress.IPv4Network) -> str:
+    return str(net.broadcast_address) if net.prefixlen < 31 else "–"
+
+
+def to_binary(address) -> str:
+    return ".".join(f"{octet:08b}" for octet in ipaddress.IPv4Address(address).packed)
+
+
+def group(value: int) -> str:
+    return f"{value:,}".replace(",", ".")
+
+
+# -------------------------
+# Ekran
+# -------------------------
+class Style:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def __call__(self, code: str, text) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.enabled else str(text)
+
+
+HEAD, NETWORK, HOST, DIM, OK, BAD = "1;36", "36", "33", "2", "32", "31"
+
+
+def color_supported() -> bool:
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return False
+    if os.name == "nt":
+        os.system("")  # Windows konsolunda renk kodlarını açar
+    return True
+
+
+def split_binary(address, prefix: int, style: Style) -> str:
+    """İkilik gösterim; ağ bitleri ve host bitleri ayrı renkte."""
+    text, bits, out = to_binary(address), 0, ["", ""]
+    for char in text:
+        out[bits >= prefix] += char
+        bits += char != "."
+    return style(NETWORK, out[0]) + style(HOST, out[1])
+
+
+def print_plan(plan: Plan, style: Style) -> None:
+    net = plan.network
+    mask = ipaddress.IPv4Network(f"0.0.0.0/{plan.prefix}").netmask
+    print()
+    print(style(HEAD, f"{net}  →  {group(plan.count)} × /{plan.prefix}"))
+    print(f"Maske          {mask}   {style(DIM, f'wildcard {ipaddress.IPv4Address(int(mask) ^ 0xFFFFFFFF)}')}")
+    print(f"Ağ başına      {group(plan.hosts)} kullanılabilir adres")
+    print(f"Toplam         {group(plan.hosts * plan.count)} kullanılabilir adres")
+    if plan.available > plan.count:
+        print(f"Boşta kalan    {group(plan.available - plan.count)} adet /{plan.prefix}")
+    print(f"Bitler         {split_binary(net.network_address, plan.prefix, style)}   "
+          f"{style(NETWORK, 'ağ')} / {style(HOST, 'host')}")
+    print()
+
+    rows = []
+    for i, sub in enumerate(islice(plan.subnets(), SHOWN), 1):
+        rows.append((group(i), str(sub), " – ".join(usable_range(sub)), broadcast(sub)))
+    titles = ("#", "Ağ", "Kullanılabilir aralık", "Yayın")
+    widths = [max(len(r[c]) for r in [titles, *rows]) for c in range(4)]
+    print(style("1", "  ".join(t.rjust(w) if c == 0 else t.ljust(w)
+                               for c, (t, w) in enumerate(zip(titles, widths))).rstrip()))
+    print(style(DIM, "  ".join("─" * w for w in widths)))
+    for r in rows:
+        print("  ".join((style(DIM, r[0].rjust(widths[0])), style(NETWORK, r[1].ljust(widths[1])),
+                         r[2].ljust(widths[2]), r[3])))
+    if plan.count > SHOWN:
+        hint = " Tamamı için dosyaya kaydedin." if plan.count <= MAX_SAVED else ""
+        print(style(DIM, f"… {group(plan.count - SHOWN)} alt ağ daha.{hint}"))
+    print()
+
+
+def print_detail(plan: Plan, number: int, style: Style) -> None:
+    if not 1 <= number <= plan.count:
+        raise SubnetError(f"1 ile {group(plan.count)} arasında bir alt ağ numarası yazın.")
+    base = int(plan.network.network_address) + (number - 1) * 2 ** (32 - plan.prefix)
+    sub = ipaddress.IPv4Network((base, plan.prefix))
+    first, last = usable_range(sub)
+    print()
+    print(style(HEAD, f"Alt ağ {group(number)}  {sub}"))
+    for name, value in (("Ağ adresi", str(sub.network_address)), ("Maske", str(sub.netmask)), ("İlk adres", first),
+                        ("Son adres", last), ("Yayın", broadcast(sub))):
+        bits = "" if value == "–" else split_binary(value, plan.prefix, style)
+        print(f"{name:<11}{value:<17}{bits}")
+    print()
+
+
+# -------------------------
+# Dosya
+# -------------------------
+def save(plan: Plan, path: Path) -> int:
+    """Uzantı .csv ise tablo, değilse ayrıntılı metin yazar. Yazılan alt ağ sayısını döndürür."""
+    if plan.count > MAX_SAVED:
+        raise SubnetError(f"Dosyaya en çok {group(MAX_SAVED)} alt ağ yazılabilir.")
     try:
-        all_subnets = list(network.subnets(new_prefix=new_prefix))
-    except ValueError as e:
-        print(f"Alt ağ hesaplaması başarısız: {e}")
-        return [], 0, 0, 0
-
-    # İstenen kadarını al (mümkün olandan fazla istenirse sadece mevcut olanlar alınır)
-    subnets = all_subnets[:num_subnets]
-
-    subnet_info = []
-    total_hosts = 0
-
-    for subnet in subnets:
-        network_address = subnet.network_address
-        subnet_mask = subnet.netmask
-
-        if subnet.prefixlen < 31:
-            first_usable_ip = subnet[1]
-            last_usable_ip = subnet[-2]
-            subnet_hosts = (2 ** (32 - subnet.prefixlen)) - 2
+        if path.suffix.lower() == ".csv":
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                out = csv.writer(f, delimiter=";")
+                out.writerow(("No", "Ağ", "Maske", "İlk adres", "Son adres", "Yayın", "Kullanılabilir adres"))
+                for i, sub in enumerate(plan.subnets(), 1):
+                    out.writerow((i, sub, sub.netmask, *usable_range(sub), broadcast(sub), plan.hosts))
         else:
-            # /31 ve /32 için özel durum: tüm adresler kullanılabilir kabul edilir
-            first_usable_ip = subnet[0]
-            last_usable_ip = subnet[-1]
-            subnet_hosts = (2 ** (32 - subnet.prefixlen))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"{plan.network} ağı, {plan.count} alt ağ, /{plan.prefix}\n\n")
+                for i, sub in enumerate(plan.subnets(), 1):
+                    first, last = usable_range(sub)
+                    f.write(f"Alt ağ {i}: {sub}\n")
+                    for name, value in (("Ağ adresi", sub.network_address), ("Maske", sub.netmask),
+                                        ("İlk adres", first), ("Son adres", last), ("Yayın", broadcast(sub))):
+                        bits = "" if value == "–" else f"({to_binary(value)})"
+                        f.write(f"  {name:<21}{value!s:<17}{bits}".rstrip() + "\n")
+                    f.write(f"  {'Kullanılabilir adres':<21}{plan.hosts}\n\n")
+    except OSError as e:
+        raise SubnetError(f"Dosya yazılamadı: {e.strerror or e}") from None
+    return plan.count
 
-        broadcast_address = subnet.broadcast_address
 
-        subnet_info.append({
-            "Ağ Adresi": str(network_address),
-            "Subnet Mask": str(subnet_mask),
-            "İlk Kullanılabilir IP": str(first_usable_ip),
-            "Son Kullanılabilir IP": str(last_usable_ip),
-            "Broadcast Adresi": str(broadcast_address),
-            "Kullanılabilir Host Sayısı": subnet_hosts
-        })
-        total_hosts += subnet_hosts
-
-    # (subnet_info, total_hosts, new_prefix, available_subnet_count)
-    return subnet_info, total_hosts, new_prefix, len(all_subnets)
-
-def display_subnet_info(subnet_info, total_hosts, requested_count, new_prefix, available_count):
-    actual_count = len(subnet_info)
-    print(f"İstenen: {requested_count} alt ağ. Oluşturulan: {actual_count}/{available_count} alt ağ, /{new_prefix} maske ile.")
-    print(f"Toplam {total_hosts} kullanılabilir host adresi vardır.\n")
-
-    if not subnet_info:
-        return
-
-    max_length = max(len(key) for info in subnet_info for key in info.keys())
-    for i, info in enumerate(subnet_info, 1):
-        print(f"Subnet {i}:")
-        for key, value in info.items():
-            padding = ' ' * (max_length - len(key) + 1)
-            if key in ("Ağ Adresi", "İlk Kullanılabilir IP", "Son Kullanılabilir IP", "Broadcast Adresi"):
-                print(f"{key}:{padding}{value} ({ip_to_binary(value)})")
-            elif key == "Subnet Mask":
-                print(f"{key}:{padding}{value} ({subnet_mask_to_binary(value)})")
-            else:
-                print(f"{key}:{padding}{value}")
-        print()
-
-def ip_to_binary(ip):
-    return '.'.join(f'{int(octet):08b}' for octet in ip.split('.'))
-
-def subnet_mask_to_binary(subnet_mask):
-    binary_mask = ''.join(f'{int(octet):08b}' for octet in subnet_mask.split('.'))
-    return '.'.join([binary_mask[:8], binary_mask[8:16], binary_mask[16:24], binary_mask[24:]])
-
-def save_to_file(subnet_info, filename="subnet_info.txt"):
-    with open(filename, 'w', encoding='utf-8') as file:
-        for i, info in enumerate(subnet_info, 1):
-            file.write(f"Subnet {i}:\n")
-            for key, value in info.items():
-                if key in ("Ağ Adresi", "İlk Kullanılabilir IP", "Son Kullanılabilir IP", "Broadcast Adresi"):
-                    file.write(f"{key}: {value} ({ip_to_binary(value)})\n")
-                elif key == "Subnet Mask":
-                    file.write(f"{key}: {value} ({subnet_mask_to_binary(value)})\n")
-                else:
-                    file.write(f"{key}: {value}\n")
-            file.write("\n")
-
-def main():
-    print("****************************************************")
-    print("*            Subnet Hesaplama Aracı                *")
-    print("*                Doğaner Serim                     *")
-    print("****************************************************\n")
-
+# -------------------------
+# Çalıştırma
+# -------------------------
+def ask(question: str, convert, style: Style):
+    """Geçerli bir yanıt gelene kadar aynı soruyu sorar."""
     while True:
-        ip_address = input("IP adresini girin: ").strip()
         try:
-            ipaddress.IPv4Address(ip_address)
-        except ipaddress.AddressValueError:
-            print("Geçersiz IP adresi! Lütfen geçerli bir IPv4 adresi girin.")
-            continue
+            return convert(input(question).strip())
+        except SubnetError as e:
+            print(style(BAD, e))
 
-        # CIDR girişi
-        try:
-            cidr = int(input("CIDR değerini girin (ör. 25): ").strip())
-        except ValueError:
-            print("Geçersiz giriş! CIDR tamsayı olmalıdır.")
-            continue
 
-        if not 0 <= cidr <= 32:
-            print("Geçersiz CIDR değeri! CIDR değeri 0 ile 32 arasında olmalıdır.")
-            continue
+def to_count(text: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        raise SubnetError("Bir tam sayı yazın. Örnek: 4") from None
 
-        # Alt ağ sayısı girişi
-        try:
-            num_subnets = int(input("Kaç alt ağa bölmek istiyorsunuz: ").strip())
-        except ValueError:
-            print("Geçersiz giriş! Alt ağ sayısı tamsayı olmalıdır.")
-            continue
 
-        subnet_info, total_hosts, new_prefix, available_count = calculate_subnets(ip_address, cidr, num_subnets)
-
-        if subnet_info:
-            display_subnet_info(subnet_info, total_hosts, num_subnets, new_prefix, available_count)
-
-        # Komut döngüsü
+def interactive(style: Style) -> None:
+    print(style(HEAD, "SubnetMaster") + style(DIM, "  IPv4 alt ağ hesaplayıcı"))
+    while True:
+        network = ask("\nAğ (örn. 192.168.1.0/24): ", parse_network, style)
+        plan = ask("Kaç alt ağ: ", lambda text: make_plan(network, to_count(text)), style)
+        print_plan(plan, style)
         while True:
-            command = input("Komut girin (reset, exit, save): ").strip().lower()
-            if command == "reset":
-                os.system('cls' if os.name == 'nt' else 'clear')
-                break
-            elif command == "exit":
-                return
-            elif command == "save":
-                save_to_file(subnet_info)
-                print("Bilgiler kaydedildi.")
-            else:
-                print("Geçersiz komut. Lütfen tekrar deneyin.")
+            print(style(DIM, "detay <no>   kaydet [dosya]   yeni   çıkış"))
+            command, _, value = input("> ").strip().partition(" ")
+            command, value = command.lower(), value.strip()
+            try:
+                if command in ("yeni", "reset"):
+                    break
+                if command in ("çıkış", "cikis", "exit", "quit"):
+                    return
+                if command in ("detay", "detail"):
+                    print_detail(plan, to_count(value), style)
+                elif command in ("kaydet", "save"):
+                    path = Path(value or "subnet_info.txt").expanduser()
+                    if path.exists() and input(f"{path} zaten var. Üzerine yazılsın mı? (e/h): ").strip().lower() != "e":
+                        continue
+                    count = save(plan, path)
+                    print(style(OK, f"{group(count)} alt ağ kaydedildi: {path.resolve()}"))
+                elif command:
+                    print(style(BAD, f"“{command}” komutu yok."))
+            except SubnetError as e:
+                print(style(BAD, e))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="IPv4 ağını eşit alt ağlara böler. Parametresiz çalışınca soru sorar.")
+    parser.add_argument("ag", nargs="?", help="ağ, örn. 192.168.1.0/24")
+    parser.add_argument("sayi", nargs="?", type=int, default=1, help="alt ağ sayısı (varsayılan 1)")
+    parser.add_argument("-d", "--detay", type=int, metavar="NO", help="bu numaralı alt ağın ikilik ayrıntısı")
+    parser.add_argument("-k", "--kaydet", type=Path, metavar="DOSYA", help=".txt veya .csv dosyasına yazar")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parser.parse_args(argv)
+    style = Style(color_supported())
+    try:
+        if args.ag is None:
+            interactive(style)
+            return 0
+        plan = make_plan(parse_network(args.ag), args.sayi)
+        print_plan(plan, style)
+        if args.detay is not None:
+            print_detail(plan, args.detay, style)
+        if args.kaydet:
+            print(style(OK, f"{group(save(plan, args.kaydet))} alt ağ kaydedildi: {args.kaydet.resolve()}"))
+    except SubnetError as e:
+        print(style(BAD, e), file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print()
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

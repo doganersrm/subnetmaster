@@ -1,26 +1,54 @@
 # SubnetMaster
 
-<img width="973" height="217" alt="8" src="https://github.com/user-attachments/assets/c2073639-4cd1-40b4-b3f0-4f6816a1e60c" />
+Bir IPv4 ağını istediğiniz sayıda alt ağa bölen komut satırı aracı. Ağ ve host bitlerini renkle ayırır, sonucu metin veya CSV olarak kaydeder.
 
+<img src="docs/etkilesimli.png" width="720" alt="192.168.1.0/24 ağının 4 alt ağa bölünmesi ve ikinci alt ağın ikilik ayrıntısı">
 
+## Neler yapar?
 
-**IP Subnet Hesaplayıcı (IPv4)**  
-Basit, interaktif ve güçlü bir Python aracı ile verdiğiniz bir IPv4 adresini istediğiniz sayıda alt ağa (subnet) bölebilir, tüm detayları (ağ adresi, yayın adresi, kullanılabilir IP aralığı, maskeler ve ikilik gösterim) ile birlikte görüntüleyebilirsiniz.
+- Uygun maskeyi kendisi bulur, her alt ağın kullanılabilir aralığını ve yayın adresini listeler
+- Toplam adres sayısını, wildcard maskesini ve boşta kalan alt ağları gösterir
+- Ağı `192.168.1.0/24`, `192.168.1.0/255.255.255.0` veya `192.168.1.0 24` biçiminde kabul eder
+- `/31` ve `/32` ağları doğru hesaplar
+- Milyonlarca alt ağda da beklemeden sonuç verir; ekrana ilk 32'sini yazar
+
+## Çalıştırma
+
+Python 3.8 veya üzeri yeterlidir, ek kütüphane gerekmez. Windows, Linux ve macOS'ta çalışır.
+
+```bash
+git clone https://github.com/doganersrm/subnetmaster.git
+cd subnetmaster
+python subnetmaster.py
+```
+
+Program önce ağı, sonra alt ağ sayısını sorar. Ardından şu komutları kullanabilirsiniz:
+
+| Komut | İşlem |
+| --- | --- |
+| `detay 2` | 2 numaralı alt ağı ikilik gösterimiyle açar |
+| `kaydet` | `subnet_info.txt` dosyasına yazar |
+| `kaydet plan.csv` | Excel'de açılabilen tablo olarak yazar |
+| `yeni` | Baştan başlar |
+| `çıkış` | Kapatır |
+
+Eski `save`, `reset` ve `exit` komutları da çalışır.
+
+## Tek komutla
+
+```bash
+python subnetmaster.py 10.20.0.0/16 6 --kaydet plan.csv
+```
+
+<img src="docs/tek-komut.png" width="720" alt="10.20.0.0/16 ağının tek komutla 6 alt ağa bölünüp plan.csv dosyasına kaydedilmesi">
+
+| Seçenek | İşlem |
+| --- | --- |
+| `-d`, `--detay NO` | Bu numaralı alt ağın ikilik ayrıntısını yazar |
+| `-k`, `--kaydet DOSYA` | `.txt` veya `.csv` dosyasına yazar |
+
+Testler: `python -m unittest`
 
 ---
 
-## Özellikler
-
-- IPv4 CIDR desteği  
-- Otomatik subnet hesaplama (2ⁿ tabanlı)  
-- Her subnet için:
-  - Ağ Adresi
-  - Subnet Mask
-  - İlk & Son Kullanılabilir IP
-  - Broadcast Adresi
-  - Kullanılabilir Host Sayısı  
-- Binary gösterim desteği  
-- Çıktıyı `.txt` dosyasına kaydetme  
-- Hatalı girişler için yönlendirme yapan sağlam doğrulama  
-- Windows, Linux, macOS uyumlu
-
+Doğaner Serim
